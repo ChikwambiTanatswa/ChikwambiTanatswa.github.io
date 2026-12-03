@@ -35,15 +35,89 @@ Package Manager install attempt failed repeatedly with "unable to retrieve packa
 
 ### Suricata configuration
 1. Services > Suricata > Interfaces — added LAN (em1), the interface facing Metasploitable2.
-2. On enabling the LAN interface, pfSense warned that Suricata requires Hardware Checksum Offloading, Hardware TCP Segmentation Offloading, and Hardware Large Receive Offloading to all be disabled for proper operation on this NIC type (VirtualBox e1000). Went to System > Advanced > Networking and checked all three "Disable hardware..." boxes (checksum offload had initially been missed/left unchecked), saved, and rebooted pfSense for the change to take effect.
+2. On enabling the LAN interface, pfSense warned that Suricata requires Hardware Checksum Offloading, Hardware TCP Segmentation Offloading, and Hardware Large Receive Offloading to all be disabled for proper operation on this NIC type (VirtualBox e1000). Went to System > Advanced > Networking and checked all three "Disable hardware..." boxes, saved, and rebooted pfSense for the change to take effect.
 3. Left default rule categories (ET Open) enabled on the interface — no additional heavy rule sets added.
 4. Started the interface and confirmed it showed "running" (green).
 5. Generated test traffic from Kali: `ping -c 4 192.168.1.1` and an `nmap -sS 192.168.1.1` scan.
 6. Checked Services > Suricata > Alerts for the LAN interface.
 
-### Result
+### Suricata — Result
 The Nmap scan was logged under Suricata's Alerts for the LAN interface, showing TCP and ICMP entries between 192.168.1.101 (Kali) and 192.168.1.1 (pfSense) (screenshot captured).
 <img width="1023" height="312" alt="Pasted image 20261017211034" src="https://github.com/user-attachments/assets/2acb6652-559c-4e19-8fbf-37228d532479" />
+
+
+### Reconnaissance — Metasploitable2 target identification
+Ran a full service/version scan against Metasploitable2 to confirm the target's IP and enumerate attack surface for Phase 2:
+
+```
+nmap -Pn -sV -sC 192.168.1.103
+```
+
+Key results:
+
+```
+PORT     STATE SERVICE     VERSION
+21/tcp   open  ftp         vsftpd 2.3.4
+22/tcp   open  ssh         OpenSSH 4.7p1 Debian 8ubuntu1 (protocol 2.0)
+23/tcp   open  telnet      Linux telnetd
+25/tcp   open  smtp        Postfix smtpd
+53/tcp   open  domain      ISC BIND 9.4.2
+80/tcp   open  http        Apache httpd 2.2.8 ((Ubuntu) DAV/2)
+111/tcp  open  rpcbind     2 (RPC #100000)
+139/tcp  open  netbios-ssn Samba smbd 3.X - 4.X (workgroup: WORKGROUP)
+445/tcp  open  netbios-ssn Samba smbd 3.0.20-Debian (workgroup: WORKGROUP)
+512/tcp  open  exec        netkit-rsh rexecd
+513/tcp  open  login
+514/tcp  open  tcpwrapped
+1099/tcp open  java-rmi    GNU Classpath grmiregistry
+1524/tcp open  bindshell   Metasploitable root shell
+2049/tcp open  nfs         2-4 (RPC #100003)
+2121/tcp open  ftp         ProFTPD 1.3.1
+3306/tcp open  mysql       MySQL 5.0.51a-3ubuntu5
+5432/tcp open  postgresql  PostgreSQL DB 8.3.0 - 8.3.7
+5900/tcp open  vnc         VNC (protocol 3.3)
+6000/tcp open  X11         (access denied)
+6667/tcp open  irc         UnrealIRCd
+8009/tcp open  ajp13       Apache Jserv (Protocol v1.3)
+8180/tcp open  http        Apache Tomcat/Coyote JSP engine 1.1
+```
+
+Notable findings:
+- `vsftpd 2.3.4` on port 21 — a well-documented backdoored version (CVE-2011-2523), likely Phase 2 target.
+- `UnrealIRCd` on 6667 — also known to have a backdoored version (CVE-2010-2075).
+- `1524/tcp open bindshell Metasploitable root shell` — a root shell already exposed directly on this port, by design, for the lab.
+- SMB signing disabled (`message_signing: disabled (dangerous, but default)`).
+- Both SSL services (SMTP, PostgreSQL) presenting expired, self-signed certificates and supporting SSLv2.
+
+### Host-side log source — Metasploitable2
+Connected via SSH (`msfadmin:msfadmin`, port 22) rather than Telnet (port 23), which was left untouched as a future attack target rather than used for admin access.
+
+Confirmed both `/var/log/auth.log` and `/var/log/syslog` exist and are actively populating. Excerpts below correspond to the Nmap scan above being run from Kali (192.168.1.101):
+
+**auth.log** — captured SSH negotiation noise from Nmap's version/script scanning, and the subsequent legitimate SSH login:
+```
+Dec  3 03:38:06 metasploitable sshd[4822]: Protocol major versions differ for 192.168.1.101: SSH-2.0-OpenSSH_4.7p1 Debian-8ubuntu1 vs. SSH-1.5-Nmap-SSH1-Hostkey
+Dec  3 03:38:07 metasploitable sshd[4824]: Protocol major versions differ for 192.168.1.101: SSH-2.0-OpenSSH_4.7p1 Debian-8ubuntu1 vs. SSH-1.5-NmapNSE_1.0
+Dec  3 03:39:45 metasploitable sshd[4913]: Accepted password for msfadmin from 192.168.1.101 port 57542 ssh2
+Dec  3 03:39:45 metasploitable sshd[4915]: pam_unix(sshd:session): session opened for user msfadmin by (uid=0)
+```
+Also visible: an earlier failed console login attempt unrelated to the scan (`login[4641]: FAILED LOGIN ... FOR 'UNKNOWN'`), and rsh/rlogin connection attempts on "illegal ports" from 192.168.1.101, consistent with Nmap's `-sC` default script probing.
+
+**syslog** — captured repeated Postfix SMTP STARTTLS probe/disconnect cycles from Nmap's SMTP script enumeration:
+```
+Dec  3 03:38:08 metasploitable postfix/smtpd[4754]: connect from unknown[192.168.1.101]
+Dec  3 03:38:08 metasploitable postfix/smtpd[4754]: SSL_accept error from unknown[192.168.1.101]: -1
+Dec  3 03:38:08 metasploitable postfix/smtpd[4754]: lost connection after STARTTLS from unknown[192.168.1.101]
+Dec  3 03:38:08 metasploitable postfix/smtpd[4754]: disconnect from unknown[192.168.1.101]
+```
+
+### GAPS
+- Exact full Suricata alert list (beyond the screenshot) not recorded in text form.
+- No packet capture (pcap) saved alongside the Suricata alerts for this test traffic — may be worth enabling for Phase 2's actual attack evidence.
+
+---
+**Status:** Both log sources (Suricata/network-side, Metasploitable2 auth.log+syslog/host-side) confirmed working and already capturing real reconnaissance traffic. **Next:** Phase 2 — generate real attack traffic (vsftpd 2.3.4 backdoor is the strongest documented starting point from the scan results) and capture the resulting evidence in both log sources. **Risk:** the intermittent pfSense package-fetch issue from setup was never fully root-caused; unrelated to attack work but worth remembering if package management comes up again.
+
 
 
 
